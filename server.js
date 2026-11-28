@@ -16,6 +16,8 @@ const RATE_LIMIT_MAX_REQ = 90;
 const MAX_CANDIDATE_INSTANCES = 25;
 const UPSTREAM_TIMEOUT_MS = 5000;
 
+const VALID_SORTS = new Set(["hot", "new", "top", "rising", "controversial"]);
+
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -41,6 +43,29 @@ const responseCache = new Map();
 const badInstanceUntil = new Map();
 const rateLimitMap = new Map();
 let dynamicInstances = [...FALLBACK_INSTANCES];
+
+function normalizeSort(rawSort) {
+  const s = String(rawSort || "hot").toLowerCase().trim();
+  return VALID_SORTS.has(s) ? s : "hot";
+}
+
+function formatTimeAgoFromUtc(createdUtc) {
+  const sec = Number(createdUtc);
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - sec);
+  if (diff < 60) return `${diff}s ago`;
+  const min = Math.floor(diff / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day}d ago`;
+  const mo = Math.floor(day / 30);
+  if (mo < 12) return `${mo}mo ago`;
+  const yr = Math.floor(day / 365);
+  return `${yr}y ago`;
+}
 
 function loadDiskCache() {
   try {
@@ -274,10 +299,15 @@ function parseJsonPosts(jsonText, subName, limit) {
     const d = item && item.data ? item.data : item;
     if (!d || !d.title) continue;
     const id = extractPostId(d.id, d.permalink, d.url) || `post_${posts.length + 1}`;
+    const flair = stripTags(d.link_flair_text || d.flair || "");
+    const timeAgo = stripTags(d.timeAgo || d.createdAgo || "") || formatTimeAgoFromUtc(d.created_utc);
+
     posts.push({
       id,
       title: String(d.title),
       author: cleanAuthorName(d.author || "unknown"),
+      flair,
+      timeAgo,
       score: Number(d.score || 0),
       commentsCount: Number(d.num_comments || 0),
       url: String(d.url || ""),
@@ -305,6 +335,8 @@ function parseRssPosts(xmlText, subName, limit) {
     const descMatch = block.match(
       /<description[^>]*>([\s\S]*?)<\/description>|<content[^>]*>([\s\S]*?)<\/content>/i
     );
+    const catMatch = block.match(/<category[^>]*>([\s\S]*?)<\/category>/i);
+    const dateMatch = block.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>|<updated[^>]*>([\s\S]*?)<\/updated>/i);
 
     const rawLink = decodeHtmlEntities(stripTags(linkMatch ? linkMatch[1] || linkMatch[2] || "" : ""));
     const postId = extractPostId("", rawLink, rawLink) || `rss_${entries.length + 1}`;
@@ -315,6 +347,15 @@ function parseRssPosts(xmlText, subName, limit) {
 
     const author = cleanAuthorName(authorMatch ? authorMatch[1] || authorMatch[2] || "" : "");
     const summary = stripTags(descMatch ? descMatch[1] || descMatch[2] || "" : "").slice(0, 280);
+    const flair = stripTags(catMatch ? catMatch[1] : "");
+
+    let timeAgo = "";
+    if (dateMatch && dateMatch[1]) {
+      const parsedMs = Date.parse(stripTags(dateMatch[1]));
+      if (Number.isFinite(parsedMs)) {
+        timeAgo = formatTimeAgoFromUtc(Math.floor(parsedMs / 1000));
+      }
+    }
 
     const permalinkMatch = rawLink.match(/(\/r\/[^?#]+)/i);
     const permalink = permalinkMatch ? permalinkMatch[1] : `/r/${subName}/comments/${postId}/`;
@@ -324,6 +365,8 @@ function parseRssPosts(xmlText, subName, limit) {
         id: postId,
         title,
         author,
+        flair,
+        timeAgo,
         score: 0,
         commentsCount: 0,
         url: rawLink,
@@ -350,7 +393,6 @@ function parseHtmlPosts(htmlText, subName, limit) {
   const posts = [];
   const seenIds = new Set();
 
-  // Разбиваем по открывающему тегу <div ... class="post ..."> и захватываем его id при наличии
   const postStartRegex = /<div\b([^>]*\bclass=["'][^"']*\bpost\b[^"']*["'][^>]*)>/gi;
   const starts = [];
   let m;
@@ -369,12 +411,13 @@ function parseHtmlPosts(htmlText, subName, limit) {
     const nextIdx = i + 1 < starts.length ? starts[i + 1].index : htmlText.length;
     const block = htmlText.slice(cur.endOfOpenTag, nextIdx);
 
-    // Ищем ссылку на тред: сначала внутри h2.post_title (исключая .post_flair), затем по всему блоку поста
     let titleLinkMatch = null;
     const h2Match = block.match(/<h2\b[^>]*class=["'][^"']*post_title[^"']*["'][^>]*>([\s\S]*?)<\/h2>/i);
     if (h2Match) {
       const h2Html = h2Match[1];
-      const commentLinks = [...h2Html.matchAll(/<a\b[^>]*href=["']([^"']*\/comments\/[a-z0-9]+\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+      const commentLinks = [
+        ...h2Html.matchAll(/<a\b[^>]*href=["']([^"']*\/comments\/[a-z0-9]+\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi),
+      ];
       if (commentLinks.length > 0) {
         const chosen = commentLinks[commentLinks.length - 1];
         titleLinkMatch = [chosen[0], chosen[1], chosen[2]];
@@ -384,7 +427,9 @@ function parseHtmlPosts(htmlText, subName, limit) {
     if (!titleLinkMatch) {
       titleLinkMatch =
         block.match(/<a\b[^>]*class=["'][^"']*post_title[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i) ||
-        block.match(/<a\b(?![^>]*class=["'][^"']*post_flair[^"']*["'])[^>]*href=["']([^"']*\/comments\/[a-z0-9]+\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/i);
+        block.match(
+          /<a\b(?![^>]*class=["'][^"']*post_flair[^"']*["'])[^>]*href=["']([^"']*\/comments\/[a-z0-9]+\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/i
+        );
     }
 
     if (!titleLinkMatch) continue;
@@ -398,7 +443,16 @@ function parseHtmlPosts(htmlText, subName, limit) {
       title = titleFromSlug(rawHref, postId);
     }
 
-    // Автор поста: <a class="post_author ..." href="/u/...">u/...</a> или /user/...
+    const flairMatch =
+      block.match(/<(?:span|a|div)\b[^>]*class=["'][^"']*\bpost_flair\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|a|div)>/i) ||
+      block.match(/<(?:span|a|div)\b[^>]*class=["'][^"']*\bflair\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|a|div)>/i);
+    const flair = flairMatch ? stripTags(flairMatch[1]) : "";
+
+    const timeMatch =
+      block.match(/<time\b[^>]*>([\s\S]*?)<\/time>/i) ||
+      block.match(/<(?:span|div)\b[^>]*class=["'][^"']*\b(?:post_time|created|time_ago)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i);
+    const timeAgo = timeMatch ? stripTags(timeMatch[1]) : "";
+
     const authorMatch =
       block.match(/<a\b[^>]*class=["'][^"']*\bpost_author\b[^"']*["'][^>]*>([\s\S]*?)<\/a>/i) ||
       block.match(/<a\b[^>]*href=["']\/(?:u|user)\/([^"'/?#]+)["'][^>]*>([\s\S]*?)<\/a>/i);
@@ -426,6 +480,8 @@ function parseHtmlPosts(htmlText, subName, limit) {
       id: postId,
       title,
       author,
+      flair,
+      timeAgo,
       score,
       commentsCount,
       url: permalink,
@@ -435,6 +491,29 @@ function parseHtmlPosts(htmlText, subName, limit) {
   }
 
   return posts;
+}
+
+function estimateHtmlCommentDepth(openTagAttrs, blockBefore) {
+  const attrs = String(openTagAttrs || "");
+  const depthAttr = attrs.match(/\bdata-depth=["']?(\d+)["']?/i);
+  if (depthAttr) {
+    return Math.min(8, Math.max(0, parseInt(depthAttr[1], 10) || 0));
+  }
+
+  const marginAttr = attrs.match(/margin-left\s*:\s*(\d+)(?:px|rem|em)/i);
+  if (marginAttr) {
+    const px = parseInt(marginAttr[1], 10) || 0;
+    if (px > 0) {
+      return Math.min(8, Math.max(1, Math.round(px / 16)));
+    }
+  }
+
+  const nestedRepliesMatch = String(blockBefore || "").match(/<div\b[^>]*class=["'][^"']*\b(?:replies|children|comment_replies)\b[^"']*["'][^>]*>/gi);
+  if (nestedRepliesMatch && nestedRepliesMatch.length > 0) {
+    return Math.min(8, nestedRepliesMatch.length);
+  }
+
+  return 0;
 }
 
 function parseHtmlThread(htmlText, subName, postId) {
@@ -470,12 +549,13 @@ function parseHtmlThread(htmlText, subName, postId) {
   const selftext = bodyMatch ? stripTags(bodyMatch[1]).slice(0, 4000) : "";
 
   const comments = [];
-  const commentStartRegex = /<div\b[^>]*class=["'][^"']*\bcomment\b[^"']*["'][^>]*>/gi;
+  const commentStartRegex = /<div\b([^>]*\bclass=["'][^"']*\bcomment\b[^"']*["'][^>]*)>/gi;
   const cStarts = [];
   let cm;
   while ((cm = commentStartRegex.exec(htmlText)) !== null) {
     cStarts.push({
       index: cm.index,
+      attrs: cm[1] || "",
       endOfOpenTag: commentStartRegex.lastIndex,
     });
   }
@@ -484,6 +564,8 @@ function parseHtmlThread(htmlText, subName, postId) {
     const cur = cStarts[i];
     const nextIdx = i + 1 < cStarts.length ? cStarts[i + 1].index : htmlText.length;
     const cBlock = htmlText.slice(cur.endOfOpenTag, nextIdx);
+    const prevSliceStart = Math.max(0, cur.index - 240);
+    const blockBefore = htmlText.slice(prevSliceStart, cur.index);
 
     const cAuthorMatch =
       cBlock.match(/<a\b[^>]*class=["'][^"']*\bcomment_author\b[^"']*["'][^>]*>([\s\S]*?)<\/a>/i) ||
@@ -502,11 +584,13 @@ function parseHtmlThread(htmlText, subName, postId) {
       : "unknown";
     const cScoreMatch = cBlock.match(/<span\b[^>]*class=["'][^"']*\bcomment_score\b[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     const cScore = cScoreMatch ? parseScoreText(cScoreMatch[1]) : 0;
+    const depth = estimateHtmlCommentDepth(cur.attrs, blockBefore);
 
     comments.push({
       id: `c_${i + 1}`,
       author: cAuthor,
       score: cScore,
+      depth,
       body: cBody,
     });
   }
@@ -524,23 +608,47 @@ function parseHtmlThread(htmlText, subName, postId) {
   };
 }
 
-async function fetchFromInstanceChain(baseUrl, cleanSub, safeLimit) {
+function flattenJsonComments(commentChildren, depth, out, maxCount) {
+  if (!Array.isArray(commentChildren) || out.length >= maxCount) return;
+  for (const c of commentChildren) {
+    if (out.length >= maxCount) break;
+    const cd = c && c.data ? c.data : null;
+    if (!cd || !cd.body) continue;
+    const resolvedDepth = Number.isFinite(Number(cd.depth)) ? Number(cd.depth) : depth;
+    out.push({
+      id: String(cd.id || `c_${out.length + 1}`),
+      author: cleanAuthorName(cd.author || "unknown"),
+      score: Number(cd.score || 0),
+      depth: Math.max(0, resolvedDepth),
+      body: String(cd.body).slice(0, 1200),
+    });
+
+    const repliesObj = cd.replies && typeof cd.replies === "object" ? cd.replies.data : null;
+    if (repliesObj && Array.isArray(repliesObj.children)) {
+      flattenJsonComments(repliesObj.children, resolvedDepth + 1, out, maxCount);
+    }
+  }
+}
+
+async function fetchFromInstanceChain(baseUrl, cleanSub, safeSort, safeLimit) {
+  const encSub = encodeURIComponent(cleanSub);
+  const encSort = encodeURIComponent(safeSort);
   const candidates = [
     {
       mode: "json",
-      url: `${baseUrl}/r/${encodeURIComponent(cleanSub)}.json?limit=${safeLimit}`,
+      url: `${baseUrl}/r/${encSub}/${encSort}.json?limit=${safeLimit}`,
       accept: "application/json,*/*",
       parse: (txt) => parseJsonPosts(txt, cleanSub, safeLimit),
     },
     {
       mode: "rss",
-      url: `${baseUrl}/r/${encodeURIComponent(cleanSub)}.rss?limit=${safeLimit}`,
+      url: `${baseUrl}/r/${encSub}/${encSort}.rss?limit=${safeLimit}`,
       accept: "application/rss+xml,application/xml,text/xml,*/*",
       parse: (txt) => parseRssPosts(txt, cleanSub, safeLimit),
     },
     {
       mode: "html",
-      url: `${baseUrl}/r/${encodeURIComponent(cleanSub)}`,
+      url: `${baseUrl}/r/${encSub}/${encSort}`,
       accept: "text/html,application/xhtml+xml,*/*",
       parse: (txt) => parseHtmlPosts(txt, cleanSub, safeLimit),
     },
@@ -584,13 +692,14 @@ async function fetchFromInstanceChain(baseUrl, cleanSub, safeLimit) {
   return null;
 }
 
-async function fetchSubreddit(subName, limit = 15) {
+async function fetchSubreddit(subName, sort = "hot", limit = 15) {
   const cleanSub =
     String(subName || "androidafterlife")
       .replace(/^\/?r\//i, "")
       .replace(/[^a-zA-Z0-9_]/g, "") || "androidafterlife";
+  const safeSort = normalizeSort(sort);
   const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 15, 1), 50);
-  const cacheKey = `sub:${cleanSub.toLowerCase()}:${safeLimit}`;
+  const cacheKey = `sub:${cleanSub.toLowerCase()}:${safeSort}:${safeLimit}`;
 
   const memHit = getMemCache(cacheKey);
   if (memHit) {
@@ -602,11 +711,12 @@ async function fetchSubreddit(subName, limit = 15) {
   const pool = (candidates.length > 0 ? candidates : instances).slice(0, MAX_CANDIDATE_INSTANCES);
 
   for (const baseUrl of pool) {
-    const result = await fetchFromInstanceChain(baseUrl, cleanSub, safeLimit);
+    const result = await fetchFromInstanceChain(baseUrl, cleanSub, safeSort, safeLimit);
     if (result && result.posts.length > 0) {
       const payload = {
         ok: true,
         subreddit: cleanSub,
+        sort: safeSort,
         source: "upstream",
         instance: baseUrl,
         mode: result.mode,
@@ -614,7 +724,7 @@ async function fetchSubreddit(subName, limit = 15) {
         posts: result.posts,
       };
       setMemCache(cacheKey, payload);
-      diskCache.subs[cleanSub.toLowerCase()] = {
+      diskCache.subs[cacheKey] = {
         updatedAt: new Date().toISOString(),
         instance: baseUrl,
         posts: result.posts,
@@ -625,7 +735,7 @@ async function fetchSubreddit(subName, limit = 15) {
   }
 
   try {
-    const rssUrl = `https://old.reddit.com/r/${encodeURIComponent(cleanSub)}.rss?limit=${safeLimit}`;
+    const rssUrl = `https://old.reddit.com/r/${encodeURIComponent(cleanSub)}/${encodeURIComponent(safeSort)}.rss?limit=${safeLimit}`;
     const rssRes = await fetchTextWithTimeout(
       rssUrl,
       "application/rss+xml,application/xml,text/xml,*/*",
@@ -638,6 +748,7 @@ async function fetchSubreddit(subName, limit = 15) {
         const payload = {
           ok: true,
           subreddit: cleanSub,
+          sort: safeSort,
           source: "reddit-rss",
           instance: "https://old.reddit.com",
           mode: "rss",
@@ -645,7 +756,7 @@ async function fetchSubreddit(subName, limit = 15) {
           posts,
         };
         setMemCache(cacheKey, payload);
-        diskCache.subs[cleanSub.toLowerCase()] = {
+        diskCache.subs[cacheKey] = {
           updatedAt: new Date().toISOString(),
           instance: "https://old.reddit.com",
           posts,
@@ -658,12 +769,13 @@ async function fetchSubreddit(subName, limit = 15) {
     console.warn(`[sub] rss fallback error: ${err.message}`);
   }
 
-  const diskEntry = diskCache.subs[cleanSub.toLowerCase()];
+  const diskEntry = diskCache.subs[cacheKey] || diskCache.subs[`sub:${cleanSub.toLowerCase()}:${safeLimit}`];
   if (diskEntry && Array.isArray(diskEntry.posts) && diskEntry.posts.length > 0) {
     const posts = diskEntry.posts.slice(0, safeLimit);
     return {
       ok: true,
       subreddit: cleanSub,
+      sort: safeSort,
       source: "disk-cache",
       instance: diskEntry.instance || "cache",
       mode: "cache",
@@ -678,6 +790,8 @@ async function fetchSubreddit(subName, limit = 15) {
       id: "fallback_1",
       title: `Retroddit offline fallback for r/${cleanSub}`,
       author: "retroddit",
+      flair: "",
+      timeAgo: "",
       score: 1,
       commentsCount: 0,
       url: `https://old.reddit.com/r/${cleanSub}/`,
@@ -689,6 +803,7 @@ async function fetchSubreddit(subName, limit = 15) {
   return {
     ok: true,
     subreddit: cleanSub,
+    sort: safeSort,
     source: "local-fallback",
     instance: "local-fallback",
     mode: "fallback",
@@ -740,17 +855,7 @@ async function fetchPostThread(subName, postId) {
               ? data[1].data.children
               : [];
 
-          for (const c of commentChildren) {
-            if (comments.length >= 30) break;
-            const cd = c && c.data ? c.data : null;
-            if (!cd || !cd.body) continue;
-            comments.push({
-              id: String(cd.id || `c_${comments.length + 1}`),
-              author: cleanAuthorName(cd.author || "unknown"),
-              score: Number(cd.score || 0),
-              body: String(cd.body).slice(0, 1200),
-            });
-          }
+          flattenJsonComments(commentChildren, 0, comments, 30);
 
           const payload = {
             ok: true,
@@ -892,8 +997,9 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/sub") {
       const name = parsedUrl.searchParams.get("name") || "androidafterlife";
+      const sort = parsedUrl.searchParams.get("sort") || "hot";
       const limit = parsedUrl.searchParams.get("limit") || "15";
-      const data = await fetchSubreddit(name, limit);
+      const data = await fetchSubreddit(name, sort, limit);
       sendJson(res, 200, data);
       return;
     }
@@ -922,7 +1028,7 @@ const server = http.createServer(async (req, res) => {
       endpoints: [
         "/health",
         "/api/instances",
-        "/api/sub?name=androidafterlife&limit=15",
+        "/api/sub?name=androidafterlife&sort=hot&limit=15",
         "/api/post?sub=...&id=...",
       ],
     });
