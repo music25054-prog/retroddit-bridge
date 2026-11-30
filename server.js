@@ -166,6 +166,27 @@ function extractFirstMatchText(block, patterns) {
   return "";
 }
 
+function extractTimeAgoFromBlock(block) {
+  const direct = extractFirstMatchText(block, [
+    /<time\b[^>]*>([\s\S]*?)<\/time>/i,
+    /<[^>]*class="[^"]*\b(?:post[_-]?time|post[_-]?age|timestamp|age|created)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
+    /<a\b[^>]*href="[^"]*\/comments\/[^"]*"[^>]*title="([^"]+)"/i,
+    /<span\b[^>]*title="(\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)"/i
+  ]);
+  if (direct) {
+    const relMatch = direct.match(/\b(\d+\s*[smhdwy]|1\s*mo|\d+\s*mo|\d+\s+(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago)\b/i);
+    if (relMatch) return relMatch[1].trim();
+    return direct;
+  }
+
+  const plain = decodeHtml(block);
+  const relInText = plain.match(/\b(\d+\s+(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago)\b/i);
+  if (relInText) return relInText[1].trim();
+
+  const compactRel = plain.match(/\b(\d+[smhdw])\b(?=\s*(?:\||·|•|comments?|points?|score|share|$))/i);
+  return compactRel ? compactRel[1].trim() : "";
+}
+
 function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 4) {
   return new Promise((resolve, reject) => {
     let parsed;
@@ -470,10 +491,7 @@ function parseHtmlPosts(htmlText, sub, limit) {
       /<[^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
     ]);
 
-    const timeAgo = extractFirstMatchText(block, [
-      /<time\b[^>]*>([\s\S]*?)<\/time>/i,
-      /<[^>]*class="[^"]*\b(?:post[_-]?time|timestamp|age)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
-    ]);
+    const timeAgo = extractTimeAgoFromBlock(block);
 
     const commentsText = extractFirstMatchText(block, [
       /<a\b[^>]*class="[^"]*\b(?:post[_-]?comments|comments|bylink)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
@@ -523,9 +541,11 @@ function parseHtmlPosts(htmlText, sub, limit) {
 
 function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
   const title = extractFirstMatchText(htmlText, [
-    /<[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
+    /<h1\b[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/h1>/i,
+    /<h1\b[^>]*>([\s\S]*?)<\/h1>/i,
+    /<a\b[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
     /<title\b[^>]*>([\s\S]*?)<\/title>/i
-  ]).replace(/\s*:\s*r\/.*$/i, "") || `Post ${cleanId || cleanSub}`;
+  ]).replace(/\s*(?::\s*r\/.*|\s*-\s*Redlib.*|\s*-\s*Reddit.*)$/i, "") || `Post ${cleanId || cleanSub}`;
 
   const author = (extractFirstMatchText(htmlText, [
     /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
@@ -545,9 +565,13 @@ function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
     /<a\b[^>]*class="[^"]*\b(?:post[_-]?link|external-link)\b[^"]*"[^>]*href="(https?:\/\/[^"]+)"/i
   ]);
 
+  const commentsSectionMatch = htmlText.match(/<(?:div|section)\b[^>]*(?:id="[^"]*comment[^"]*"|class="[^"]*\b(?:comments?[_-]?section|comment[_-]?list|comments?)\b[^"]*")[^>]*>/i);
+  const commentsScopeStart = commentsSectionMatch ? commentsSectionMatch.index : 0;
+  const commentsScopeHtml = htmlText.slice(commentsScopeStart);
+
   const comments = [];
   const commentBlocks = extractBalancedBlocks(
-    htmlText,
+    commentsScopeHtml,
     /<div\b[^>]*class="[^"]*\b(?:comment|comment-item|entry)\b[^"]*"[^>]*>/i,
     "div"
   );
@@ -569,10 +593,16 @@ function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
     ]);
     const cScore = parseCompactNumber(cScoreText);
 
-    const prefixHtml = htmlText.slice(0, blk.start);
-    const parentCommentOpens = (prefixHtml.match(/<div\b[^>]*class="[^"]*\b(?:comment|comment-item|replies|child)\b[^"]*"[^>]*>/gi) || []).length;
-    const parentCommentCloses = (prefixHtml.match(/<\/div>/gi) || []).length;
-    const depth = Math.max(0, Math.min(8, parentCommentOpens - parentCommentCloses));
+    const dataDepthAttr = blk.html.match(/\bdata-depth="(\d+)"/i);
+    let depth = 0;
+    if (dataDepthAttr) {
+      depth = Math.max(0, Math.min(8, parseInt(dataDepthAttr[1], 10) || 0));
+    } else {
+      const enclosingBlocks = commentBlocks.filter(
+        (other) => other.start < blk.start && other.end > blk.start
+      );
+      depth = Math.max(0, Math.min(8, enclosingBlocks.length));
+    }
 
     comments.push({
       author: cAuthor,
@@ -622,7 +652,6 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
   const afterQuery = after ? `&after=${encodeURIComponent(after)}` : "";
   const candidates = getActiveInstances();
 
-  // 1. JSON через инстансы Redlib
   for (const base of candidates) {
     try {
       const jsonUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
@@ -638,7 +667,6 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
     }
   }
 
-  // 2. HTML через инстансы Redlib
   for (const base of candidates) {
     try {
       const htmlUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}?limit=${limit}${afterQuery}`;
@@ -654,7 +682,6 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
     }
   }
 
-  // 3. RSS через old.reddit.com
   try {
     const rssUrl = `https://old.reddit.com/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.rss?limit=${limit}${afterQuery}`;
     const xml = await httpGetText(rssUrl, 10000);
@@ -667,13 +694,11 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
   } catch (_) {
   }
 
-  // 4. Кэш в памяти или на диске
   const diskHit = diskCache[cacheKey] || diskCache[`sub:${sub.toLowerCase()}:${sort}:${limit}:`];
   if (diskHit && Array.isArray(diskHit.posts) && diskHit.posts.length > 0) {
     return { ...diskHit, source: "cache" };
   }
 
-  // 5. Минимальный локальный фолбэк
   return {
     source: "fallback",
     after: null,
@@ -736,7 +761,6 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
 
   const candidates = getActiveInstances();
 
-  // 1. JSON (Redlib / Reddit)
   const jsonEndpoints = [
     ...candidates.map((base) => `${base}${jsonThreadPath}?raw_json=1`),
     `https://old.reddit.com${jsonThreadPath}?raw_json=1`
@@ -760,7 +784,6 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
     }
   }
 
-  // 2. HTML треда через инстансы Redlib и old.reddit.com
   const htmlEndpoints = [
     ...candidates.map((base) => `${base}${baseThreadPath}`),
     `https://old.reddit.com${baseThreadPath}`
