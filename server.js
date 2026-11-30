@@ -317,34 +317,6 @@ async function refreshInstances(force = false) {
   console.log(`[instances] total=${cachedInstances.length} (anySuccess=${anySuccess}, addedFallback=${addedFallback})`);
   return cachedInstances;
 }
-  const merged = [];
-  const pushUnique = (u) => {
-    const norm = normalizeUrl(u);
-    if (norm && !merged.includes(norm)) merged.push(norm);
-  };
-
-  let anySuccess = false;
-  for (const src of INSTANCE_SOURCES) {
-    try {
-      const txt = await httpGetText(src, 7000);
-      const urls = extractUrlsFromInstancesPayload(txt);
-      if (urls.length > 0) {
-        anySuccess = true;
-        for (const u of urls) pushUnique(u);
-      }
-    } catch (_) {
-    }
-  }
-
-  for (const fb of FALLBACK_INSTANCES) {
-    pushUnique(fb);
-  }
-
-  cachedInstances = merged;
-  instancesFetchedAt = now;
-  instancesLastOk = anySuccess;
-  return cachedInstances;
-}
 
 function getActiveInstances() {
   const now = Date.now();
@@ -918,8 +890,11 @@ const server = http.createServer(async (req, res) => {
   sendJson(res, 404, { error: "Not found" });
 });
 
-refreshInstances(true).finally(() => {
+async function startServer() {
+  await refreshInstances(true);
   server.listen(PORT, () => {
     console.log(`Retroddit bridge listening on port ${PORT}`);
   });
-});
+}
+
+startServer();
