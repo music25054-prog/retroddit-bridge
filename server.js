@@ -89,6 +89,83 @@ function formatTimeAgo(utcSeconds) {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
+function parseCompactNumber(raw) {
+  if (!raw) return 0;
+  const cleaned = String(raw)
+    .replace(/,/g, "")
+    .replace(/\b(points?|score|karma|comments?)\b/gi, "")
+    .trim();
+  if (!cleaned || cleaned === "•" || cleaned === "-") return 0;
+
+  const m = cleaned.match(/^(-?\d+(?:\.\d+)?)\s*([kKmM])?$/);
+  if (!m) {
+    const fallbackNum = parseInt(cleaned.replace(/[^\d-]/g, ""), 10);
+    return Number.isNaN(fallbackNum) ? 0 : fallbackNum;
+  }
+
+  const num = parseFloat(m[1]);
+  const suffix = (m[2] || "").toLowerCase();
+  if (suffix === "m") return Math.round(num * 1000000);
+  if (suffix === "k") return Math.round(num * 1000);
+  return Math.round(num);
+}
+
+function extractBalancedBlocks(html, openTagRegex, tagName = "div") {
+  const blocks = [];
+  const openRe = new RegExp(
+    openTagRegex.source,
+    openTagRegex.flags.includes("g") ? openTagRegex.flags : openTagRegex.flags + "g"
+  );
+  const tokenRe = new RegExp(`<\\/?${tagName}\\b[^>]*>`, "gi");
+
+  let match;
+  while ((match = openRe.exec(html)) !== null) {
+    const startIdx = match.index;
+    tokenRe.lastIndex = startIdx;
+    let depth = 0;
+    let endIdx = -1;
+    let tok;
+
+    while ((tok = tokenRe.exec(html)) !== null) {
+      const fullTok = tok[0];
+      const isClosing = /^<\//.test(fullTok);
+      const isSelfClosing = /\/>$/.test(fullTok);
+
+      if (!isClosing && !isSelfClosing) {
+        depth += 1;
+      } else if (isClosing) {
+        depth -= 1;
+        if (depth <= 0) {
+          endIdx = tokenRe.lastIndex;
+          break;
+        }
+      }
+    }
+
+    if (endIdx > startIdx) {
+      blocks.push({
+        html: html.slice(startIdx, endIdx),
+        start: startIdx,
+        end: endIdx
+      });
+      openRe.lastIndex = endIdx;
+    }
+  }
+
+  return blocks;
+}
+
+function extractFirstMatchText(block, patterns) {
+  for (const re of patterns) {
+    const m = block.match(re);
+    if (m && m[1]) {
+      const txt = decodeHtml(m[1]);
+      if (txt) return txt;
+    }
+  }
+  return "";
+}
+
 function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 4) {
   return new Promise((resolve, reject) => {
     let parsed;
@@ -349,38 +426,91 @@ function parseRssFeed(xmlText, sub, limit) {
 
 function parseHtmlPosts(htmlText, sub, limit) {
   const posts = [];
-  const postBlockRegex = /<div\b[^>]*class="[^"]*\bpost\b[^"]*"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/gi;
-  let match;
-  while ((match = postBlockRegex.exec(htmlText)) !== null && posts.length < limit) {
-    const block = match[1];
-    const titleLinkMatch = block.match(/<a\b[^>]*class="[^"]*\bpost-title\b[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i)
+  const rawBlocks = extractBalancedBlocks(
+    htmlText,
+    /<div\b[^>]*class="[^"]*\b(?:post|submission|thing)\b[^"]*"[^>]*>/i,
+    "div"
+  );
+
+  const candidates = rawBlocks.length > 0
+    ? rawBlocks
+    : extractBalancedBlocks(htmlText, /<article\b[^>]*>/i, "article");
+
+  for (const entry of candidates) {
+    if (posts.length >= limit) break;
+    const block = entry.html;
+
+    const titleLinkMatch =
+      block.match(/<a\b[^>]*class="[^"]*\b(?:post[_-]?title|title|entry-title)\b[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i)
       || block.match(/<a\b[^>]*href="([^"]*\/comments\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
     if (!titleLinkMatch) continue;
 
     const href = decodeHtml(titleLinkMatch[1]);
     const title = decodeHtml(titleLinkMatch[2]);
-    const authorMatch = block.match(/class="[^"]*\bpost-author\b[^"]*"[^>]*>([\s\S]*?)</i);
-    const scoreMatch = block.match(/class="[^"]*\bpost-score\b[^"]*"[^>]*>([\s\S]*?)</i);
-    const timeMatch = block.match(/<time\b[^>]*>([\s\S]*?)<\/time>/i);
+    if (!title) continue;
 
-    const author = decodeHtml(authorMatch ? authorMatch[1] : "anon").replace(/^u\//i, "");
-    const scoreRaw = decodeHtml(scoreMatch ? scoreMatch[1] : "0");
-    const score = parseInt(scoreRaw.replace(/[^\d-]/g, ""), 10) || 0;
-    const timeAgo = decodeHtml(timeMatch ? timeMatch[1] : "");
     const idMatch = href.match(/\/comments\/([a-z0-9]+)\//i);
+    const id = idMatch ? idMatch[1] : "";
+
+    let author = extractFirstMatchText(block, [
+      /<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
+      /<span\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i,
+      /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i,
+      /\bu\/([A-Za-z0-9_-]{2,24})\b/
+    ]).replace(/^u\//i, "");
+    if (!author) author = "anon";
+
+    const scoreText = extractFirstMatchText(block, [
+      /<[^>]*class="[^"]*\b(?:post[_-]?score|score|unvoted|likes)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
+      /data-score="([^"]+)"/i
+    ]);
+    const score = parseCompactNumber(scoreText);
+
+    const flair = extractFirstMatchText(block, [
+      /<[^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
+    ]);
+
+    const timeAgo = extractFirstMatchText(block, [
+      /<time\b[^>]*>([\s\S]*?)<\/time>/i,
+      /<[^>]*class="[^"]*\b(?:post[_-]?time|timestamp|age)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
+    ]);
+
+    const commentsText = extractFirstMatchText(block, [
+      /<a\b[^>]*class="[^"]*\b(?:post[_-]?comments|comments|bylink)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
+      /(\d[\d.,kKmM]*\s+comments?)/i
+    ]);
+    const commentsCount = parseCompactNumber(commentsText);
+
+    const selftext = extractFirstMatchText(block, [
+      /<div\b[^>]*class="[^"]*\b(?:post[_-]?body|post[_-]?selftext|selftext|md|usertext-body)\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+    ]);
+
+    const externalUrlMatch = block.match(/<a\b[^>]*class="[^"]*\b(?:post[_-]?link|external-link|outbound)\b[^"]*"[^>]*href="(https?:\/\/[^"]+)"/i);
+    const url = externalUrlMatch
+      ? decodeHtml(externalUrlMatch[1])
+      : (href.startsWith("http") ? href : "");
+
+    let permalink = href;
+    if (href.startsWith("http")) {
+      try {
+        permalink = new URL(href).pathname;
+      } catch (_) {
+        permalink = href;
+      }
+    }
 
     posts.push({
-      id: idMatch ? idMatch[1] : "",
+      id,
       title,
       author,
       subreddit: sub,
-      flair: "",
+      flair,
       timeAgo,
-      selftext: "",
-      url: href.startsWith("http") ? href : "",
+      selftext,
+      url,
       score,
-      commentsCount: 0,
-      permalink: href
+      commentsCount,
+      permalink
     });
   }
 
@@ -389,6 +519,95 @@ function parseHtmlPosts(htmlText, sub, limit) {
     : null;
 
   return { posts, after };
+}
+
+function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
+  const title = extractFirstMatchText(htmlText, [
+    /<[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
+    /<title\b[^>]*>([\s\S]*?)<\/title>/i
+  ]).replace(/\s*:\s*r\/.*$/i, "") || `Post ${cleanId || cleanSub}`;
+
+  const author = (extractFirstMatchText(htmlText, [
+    /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
+    /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i
+  ]) || "anon").replace(/^u\//i, "");
+
+  const scoreText = extractFirstMatchText(htmlText, [
+    /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<[^>]*class="[^"]*\b(?:post[_-]?score|score)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
+  ]);
+  const score = parseCompactNumber(scoreText);
+
+  const selftext = extractFirstMatchText(htmlText, [
+    /<div\b[^>]*class="[^"]*\b(?:post[_-]?body|post[_-]?selftext|selftext|usertext-body)\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+  ]);
+
+  const url = extractFirstMatchText(htmlText, [
+    /<a\b[^>]*class="[^"]*\b(?:post[_-]?link|external-link)\b[^"]*"[^>]*href="(https?:\/\/[^"]+)"/i
+  ]);
+
+  const comments = [];
+  const commentBlocks = extractBalancedBlocks(
+    htmlText,
+    /<div\b[^>]*class="[^"]*\b(?:comment|comment-item|entry)\b[^"]*"[^>]*>/i,
+    "div"
+  );
+
+  for (const blk of commentBlocks) {
+    const cAuthor = (extractFirstMatchText(blk.html, [
+      /<a\b[^>]*class="[^"]*\b(?:comment[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
+      /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i
+    ]) || "anon").replace(/^u\//i, "");
+
+    const cBody = extractFirstMatchText(blk.html, [
+      /<div\b[^>]*class="[^"]*\b(?:comment[_-]?body|comment[_-]?text|md|usertext-body)\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i,
+      /<p\b[^>]*>([\s\S]*?)<\/p>/i
+    ]);
+    if (!cBody) continue;
+
+    const cScoreText = extractFirstMatchText(blk.html, [
+      /<[^>]*class="[^"]*\b(?:comment[_-]?score|score)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
+    ]);
+    const cScore = parseCompactNumber(cScoreText);
+
+    const prefixHtml = htmlText.slice(0, blk.start);
+    const parentCommentOpens = (prefixHtml.match(/<div\b[^>]*class="[^"]*\b(?:comment|comment-item|replies|child)\b[^"]*"[^>]*>/gi) || []).length;
+    const parentCommentCloses = (prefixHtml.match(/<\/div>/gi) || []).length;
+    const depth = Math.max(0, Math.min(8, parentCommentOpens - parentCommentCloses));
+
+    comments.push({
+      author: cAuthor,
+      score: cScore,
+      body: cBody,
+      depth
+    });
+  }
+
+  return {
+    post: {
+      id: cleanId,
+      title,
+      author,
+      subreddit: cleanSub,
+      flair: "",
+      timeAgo: "",
+      selftext,
+      url,
+      score,
+      commentsCount: comments.length,
+      permalink: cleanPath
+    },
+    comments
+  };
+}
+
+function storeCache(key, payload) {
+  memoryCache.set(key, { ts: Date.now(), payload });
+  diskCache[key] = payload;
+  if (!key.endsWith(":")) {
+    const baseKey = key.replace(/:[^:]*$/, ":");
+    if (!diskCache[baseKey]) diskCache[baseKey] = payload;
+  }
+  saveDiskCache();
 }
 
 async function fetchSubredditData({ sub, sort, limit, after }) {
@@ -410,7 +629,7 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
       const raw = await httpGetText(jsonUrl, 8000);
       const parsed = parseJsonListing(raw, sub, limit);
       if (parsed.posts.length > 0) {
-        const payload = { ...parsed, source: `redlib-json` };
+        const payload = { ...parsed, source: "redlib-json" };
         storeCache(cacheKey, payload);
         return payload;
       }
@@ -426,7 +645,7 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
       const html = await httpGetText(htmlUrl, 8000);
       const parsed = parseHtmlPosts(html, sub, limit);
       if (parsed.posts.length > 0) {
-        const payload = { ...parsed, source: `redlib-html` };
+        const payload = { ...parsed, source: "redlib-html" };
         storeCache(cacheKey, payload);
         return payload;
       }
@@ -476,16 +695,6 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
   };
 }
 
-function storeCache(key, payload) {
-  memoryCache.set(key, { ts: Date.now(), payload });
-  diskCache[key] = payload;
-  if (!key.endsWith(":")) {
-    const baseKey = key.replace(/:[^:]*$/, ":");
-    if (!diskCache[baseKey]) diskCache[baseKey] = payload;
-  }
-  saveDiskCache();
-}
-
 function flattenComments(nodes, depth = 0, out = []) {
   if (!Array.isArray(nodes)) return out;
   for (const node of nodes) {
@@ -522,17 +731,18 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
     cleanPath = `/r/${cleanSub}/comments/${cleanId}/`;
   }
   cleanPath = cleanPath.replace(/\/+$/, "");
-  if (!cleanPath.endsWith(".json")) {
-    cleanPath = `${cleanPath}.json`;
-  }
+  const baseThreadPath = cleanPath.endsWith(".json") ? cleanPath.slice(0, -5) : cleanPath;
+  const jsonThreadPath = `${baseThreadPath}.json`;
 
   const candidates = getActiveInstances();
-  const endpoints = [
-    ...candidates.map((base) => `${base}${cleanPath}?raw_json=1`),
-    `https://old.reddit.com${cleanPath}?raw_json=1`
+
+  // 1. JSON (Redlib / Reddit)
+  const jsonEndpoints = [
+    ...candidates.map((base) => `${base}${jsonThreadPath}?raw_json=1`),
+    `https://old.reddit.com${jsonThreadPath}?raw_json=1`
   ];
 
-  for (const url of endpoints) {
+  for (const url of jsonEndpoints) {
     try {
       const raw = await httpGetText(url, 9000);
       const json = JSON.parse(raw);
@@ -542,13 +752,33 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
         const post = normalizePost(postRaw, cleanSub);
         const commentChildren = json[1] && json[1].data && json[1].data.children;
         const comments = flattenComments(commentChildren, 0, []);
-        return { post, comments };
+        if (post.title || comments.length > 0) {
+          return { post, comments, source: "json" };
+        }
+      }
+    } catch (_) {
+    }
+  }
+
+  // 2. HTML треда через инстансы Redlib и old.reddit.com
+  const htmlEndpoints = [
+    ...candidates.map((base) => `${base}${baseThreadPath}`),
+    `https://old.reddit.com${baseThreadPath}`
+  ];
+
+  for (const url of htmlEndpoints) {
+    try {
+      const html = await httpGetText(url, 9000);
+      const parsed = parseHtmlThread(html, cleanSub, cleanId, baseThreadPath);
+      if (parsed.post.selftext || parsed.comments.length > 0) {
+        return { ...parsed, source: "html" };
       }
     } catch (_) {
     }
   }
 
   return {
+    source: "fallback",
     post: {
       id: cleanId,
       title: `Post ${cleanId || cleanSub}`,
@@ -556,11 +786,11 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
       subreddit: cleanSub,
       flair: "",
       timeAgo: "",
-      selftext: "Could not load full thread from upstream instances.",
+      selftext: "Could not load full thread from upstream JSON or HTML sources.",
       url: "",
       score: 0,
       commentsCount: 0,
-      permalink: cleanPath
+      permalink: baseThreadPath
     },
     comments: []
   };
