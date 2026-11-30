@@ -294,6 +294,40 @@ async function refreshInstances(force = false) {
     try {
       const txt = await httpGetText(src, 7000);
       const urls = extractUrlsFromInstancesPayload(txt);
+      console.log(`[instances] source=${src} -> found=${urls.length}`);
+      if (urls.length > 0) {
+        anySuccess = true;
+        for (const u of urls) pushUnique(u);
+      }
+    } catch (err) {
+      const reason = err && err.message ? err.message : String(err);
+      console.log(`[instances] source=${src} -> failed (${reason})`);
+    }
+  }
+
+  const beforeFallback = merged.length;
+  for (const fb of FALLBACK_INSTANCES) {
+    pushUnique(fb);
+  }
+  const addedFallback = merged.length - beforeFallback;
+
+  cachedInstances = merged;
+  instancesFetchedAt = now;
+  instancesLastOk = anySuccess;
+  console.log(`[instances] total=${cachedInstances.length} (anySuccess=${anySuccess}, addedFallback=${addedFallback})`);
+  return cachedInstances;
+}
+  const merged = [];
+  const pushUnique = (u) => {
+    const norm = normalizeUrl(u);
+    if (norm && !merged.includes(norm)) merged.push(norm);
+  };
+
+  let anySuccess = false;
+  for (const src of INSTANCE_SOURCES) {
+    try {
+      const txt = await httpGetText(src, 7000);
+      const urls = extractUrlsFromInstancesPayload(txt);
       if (urls.length > 0) {
         anySuccess = true;
         for (const u of urls) pushUnique(u);
