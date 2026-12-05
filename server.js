@@ -20,6 +20,7 @@ const FALLBACK_INSTANCES = [
 
 const INSTANCE_SOURCES = [
   "https://raw.githubusercontent.com/redlib-org/redlib-instances/main/instances.json",
+  "https://raw.githubusercontent.com/redlib-org/redlib-instances/main/instances.md",
   "https://libreddit.kavin.rocks/instances.json"
 ];
 
@@ -32,6 +33,11 @@ const badInstanceUntil = new Map();
 
 const memoryCache = new Map();
 let diskCache = loadDiskCache();
+
+function errReason(err) {
+  if (!err) return "unknown error";
+  return err.message ? err.message : String(err);
+}
 
 function loadDiskCache() {
   try {
@@ -56,11 +62,26 @@ function saveDiskCache() {
 
 function normalizeUrl(raw) {
   if (!raw || typeof raw !== "string") return "";
-  let s = raw.trim();
+  let s = raw.trim().replace(/[),.;\]>]+$/, "");
   if (!/^https?:\/\//i.test(s)) {
     s = "https://" + s;
   }
   return s.replace(/\/+$/, "");
+}
+
+function isValidInstanceUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    if (u.pathname && u.pathname !== "/") return false;
+    const host = (u.hostname || "").toLowerCase();
+    if (!host || !host.includes(".")) return false;
+    if (host.endsWith(".onion") || host.endsWith(".i2p")) return false;
+    if (/^(instances|localhost|example\.com|github\.com|raw\.githubusercontent\.com)$/i.test(host)) return false;
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host);
+  } catch (_) {
+    return false;
+  }
 }
 
 function decodeHtml(str) {
@@ -79,6 +100,17 @@ function decodeHtml(str) {
     .trim();
 }
 
+function detectBlockedHtml(html) {
+  const txt = decodeHtml(html);
+  if (/prove you're human|i'm a scraper|captcha|cf-browser-verification|just a moment\.\.\.|checking your browser|verifying your browser/i.test(txt)) {
+    return "captcha/bot-challenge";
+  }
+  if (/still loading\. try again|allow cookies for this site|continue with cookies enabled/i.test(txt)) {
+    return "cookie/js-gate";
+  }
+  return "";
+}
+
 function formatTimeAgo(utcSeconds) {
   if (!utcSeconds || Number.isNaN(Number(utcSeconds))) return "";
   const nowSec = Math.floor(Date.now() / 1000);
@@ -93,7 +125,7 @@ function parseCompactNumber(raw) {
   if (!raw) return 0;
   const cleaned = String(raw)
     .replace(/,/g, "")
-    .replace(/\b(points?|score|karma|comments?)\b/gi, "")
+    .replace(/\b(points?|score|karma|comments?|upvotes?)\b/gi, "")
     .trim();
   if (!cleaned || cleaned === "•" || cleaned === "-") return 0;
 
@@ -204,8 +236,9 @@ function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 
         port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
         path: `${parsed.pathname}${parsed.search}`,
         headers: {
-          "User-Agent": "Retroddit-Bridge/1.0",
-          "Accept": "application/json, application/rss+xml, application/xml, text/html, */*"
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9"
         }
       },
       (res) => {
@@ -243,35 +276,39 @@ function extractUrlsFromInstancesPayload(rawText) {
   const addCandidate = (val) => {
     if (!val || typeof val !== "string") return;
     const cleaned = normalizeUrl(val);
-    if (/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(cleaned) && !found.includes(cleaned)) {
+    if (isValidInstanceUrl(cleaned) && !found.includes(cleaned)) {
       found.push(cleaned);
     }
   };
 
   try {
     const json = JSON.parse(rawText);
-    if (Array.isArray(json)) {
-      for (const item of json) {
-        if (typeof item === "string") addCandidate(item);
-        else if (item && typeof item === "object") addCandidate(item.url || item.uri || item.instance);
+    if (json && Array.isArray(json.instances)) {
+      const preferred = [];
+      const secondary = [];
+
+      for (const item of json.instances) {
+        if (!item || typeof item.url !== "string") continue;
+        const cleaned = normalizeUrl(item.url);
+        if (!isValidInstanceUrl(cleaned)) continue;
+
+        const desc = typeof item.description === "string" ? item.description : "";
+        const isProtected = item.cloudflare === true || /\banubis\b/i.test(desc);
+        if (isProtected) secondary.push(cleaned);
+        else preferred.push(cleaned);
       }
-    } else if (json && typeof json === "object") {
-      for (const key of Object.keys(json)) {
-        const val = json[key];
-        if (typeof val === "string") {
-          if (/^https?:\/\//i.test(key)) addCandidate(key);
-          if (/^https?:\/\//i.test(val)) addCandidate(val);
-        } else if (val && typeof val === "object") {
-          addCandidate(key);
-          addCandidate(val.url || val.uri);
-        }
+
+      for (const u of [...preferred, ...secondary]) {
+        if (!found.includes(u)) found.push(u);
       }
+      return found;
     }
   } catch (_) {
-    const matches = rawText.match(/https?:\/\/[^\s"'<>]+/gi) || [];
-    for (const m of matches) {
-      addCandidate(m);
-    }
+  }
+
+  const matches = String(rawText || "").match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+  for (const m of matches) {
+    addCandidate(m);
   }
   return found;
 }
@@ -286,7 +323,7 @@ async function refreshInstances(force = false) {
   const merged = [];
   const pushUnique = (u) => {
     const norm = normalizeUrl(u);
-    if (norm && !merged.includes(norm)) merged.push(norm);
+    if (isValidInstanceUrl(norm) && !merged.includes(norm)) merged.push(norm);
   };
 
   let anySuccess = false;
@@ -300,8 +337,7 @@ async function refreshInstances(force = false) {
         for (const u of urls) pushUnique(u);
       }
     } catch (err) {
-      const reason = err && err.message ? err.message : String(err);
-      console.log(`[instances] source=${src} -> failed (${reason})`);
+      console.log(`[instances] source=${src} -> failed (${errReason(err)})`);
     }
   }
 
@@ -339,6 +375,11 @@ function markInstanceBad(inst) {
   badInstanceUntil.set(inst, Date.now() + BAD_INSTANCE_COOLDOWN_MS);
 }
 
+function shouldSkipHtmlForInstance(reasonMsg) {
+  const msg = String(reasonMsg || "");
+  return /\bHTTP (?:403|418|429)\b/i.test(msg);
+}
+
 function normalizePost(raw, fallbackSub) {
   const d = raw && raw.data ? raw.data : raw || {};
   const id = String(d.id || d.name || "").replace(/^t3_/, "");
@@ -370,7 +411,11 @@ function normalizePost(raw, fallbackSub) {
 }
 
 function parseJsonListing(rawJson, sub, limit) {
-  const data = JSON.parse(rawJson);
+  const trimmed = String(rawJson || "").trim();
+  if (!trimmed || /^\s*</.test(trimmed)) {
+    throw new Error("response is HTML/non-JSON");
+  }
+  const data = JSON.parse(trimmed);
   const listing = data && data.data ? data.data : data;
   const children = listing && Array.isArray(listing.children)
     ? listing.children
@@ -395,109 +440,90 @@ function parseJsonListing(rawJson, sub, limit) {
   return { posts, after };
 }
 
-function parseRssFeed(xmlText, sub, limit) {
-  const items = [];
-  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
-  let match;
-  while ((match = itemRegex.exec(xmlText)) !== null && items.length < limit) {
-    const block = match[1];
-    const titleMatch = block.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-    const linkMatch = block.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i);
-    const authorMatch = block.match(/<(?:dc:creator|author)\b[^>]*>([\s\S]*?)<\/(?:dc:creator|author)>/i);
-    const pubDateMatch = block.match(/<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i);
-    const descMatch = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i);
+function removeBalancedDivsByClass(htmlText, classPattern) {
+  const openRe = new RegExp(`<div\\b[^>]*class="[^"]*\\b${classPattern}\\b[^"]*"[^>]*>`, "i");
+  const blocks = extractBalancedBlocks(htmlText, openRe, "div");
+  if (blocks.length === 0) return htmlText;
 
-    const title = decodeHtml(titleMatch ? titleMatch[1] : "(no title)");
-    const link = decodeHtml(linkMatch ? linkMatch[1] : "");
-    const author = decodeHtml(authorMatch ? authorMatch[1] : "anon");
-    const desc = decodeHtml(descMatch ? descMatch[1] : "");
-
-    let timeAgo = "";
-    if (pubDateMatch && pubDateMatch[1]) {
-      const ts = Date.parse(pubDateMatch[1].trim());
-      if (!Number.isNaN(ts)) {
-        timeAgo = formatTimeAgo(Math.floor(ts / 1000));
-      }
-    }
-
-    const idMatch = link.match(/\/comments\/([a-z0-9]+)\//i);
-    const id = idMatch ? idMatch[1] : "";
-    let permalink = "";
-    try {
-      permalink = link ? new URL(link).pathname : "";
-    } catch (_) {
-      permalink = link;
-    }
-
-    items.push({
-      id,
-      title,
-      author,
-      subreddit: sub,
-      flair: "",
-      timeAgo,
-      selftext: desc,
-      url: link,
-      score: 0,
-      commentsCount: 0,
-      permalink
-    });
+  let out = "";
+  let cursor = 0;
+  for (const blk of blocks) {
+    if (blk.start < cursor) continue;
+    out += htmlText.slice(cursor, blk.start) + " ";
+    cursor = blk.end;
   }
+  out += htmlText.slice(cursor);
+  return out;
+}
 
-  const after = items.length > 0 && items[items.length - 1].id
-    ? `t3_${items[items.length - 1].id}`
-    : null;
-
-  return { posts: items, after };
+function stripChromeNoise(htmlText) {
+  const withoutPopups = removeBalancedDivsByClass(String(htmlText || ""), "popup");
+  return withoutPopups
+    .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ");
 }
 
 function parseHtmlPosts(htmlText, sub, limit) {
   const posts = [];
+  const cleanedHtml = stripChromeNoise(htmlText);
   const rawBlocks = extractBalancedBlocks(
-    htmlText,
-    /<div\b[^>]*class="[^"]*\b(?:post|submission|thing)\b[^"]*"[^>]*>/i,
+    cleanedHtml,
+    /<div\b[^>]*class="[^"]*\b(?:post|submission|thing|feed-item|entry)\b[^"]*"[^>]*>/i,
     "div"
   );
 
-  const candidates = rawBlocks.length > 0
-    ? rawBlocks
-    : extractBalancedBlocks(htmlText, /<article\b[^>]*>/i, "article");
+  const articleBlocks = extractBalancedBlocks(cleanedHtml, /<article\b[^>]*>/i, "article");
+  const candidates = rawBlocks.length > 0 ? rawBlocks : articleBlocks;
 
   for (const entry of candidates) {
     if (posts.length >= limit) break;
     const block = entry.html;
 
-    const titleLinkMatch =
-      block.match(/<a\b[^>]*class="[^"]*\b(?:post[_-]?title|title|entry-title)\b[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i)
-      || block.match(/<a\b[^>]*href="([^"]*\/comments\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!titleLinkMatch) continue;
-
-    const href = decodeHtml(titleLinkMatch[1]);
-    const title = decodeHtml(titleLinkMatch[2]);
-    if (!title) continue;
-
-    const idMatch = href.match(/\/comments\/([a-z0-9]+)\//i);
-    const id = idMatch ? idMatch[1] : "";
-
-    let author = extractFirstMatchText(block, [
-      /<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
-      /<span\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i,
-      /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i,
-      /\bu\/([A-Za-z0-9_-]{2,24})\b/
-    ]).replace(/^u\//i, "");
-    if (!author) author = "anon";
-
-    const scoreText = extractFirstMatchText(block, [
-      /<[^>]*class="[^"]*\b(?:post[_-]?score|score|unvoted|likes)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
-      /data-score="([^"]+)"/i
-    ]);
-    const score = parseCompactNumber(scoreText);
-
     const flair = extractFirstMatchText(block, [
       /<[^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
     ]);
 
-    const timeAgo = extractTimeAgoFromBlock(block);
+    const titleLinkMatch =
+      block.match(/<h[1-4]\b[^>]*class="[^"]*\bpost[_-]?title\b[^"]*"[^>]*>[\s\S]*?<a\b(?![^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair|badge|tag)\b)[^>]*href="([^"]*\/comments\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i)
+      || block.match(/<a\b[^>]*class="[^"]*\b(?:post[_-]?title|thread-title|entry-title)\b[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i)
+      || block.match(/<h[1-4]\b[^>]*>[\s\S]*?<a\b(?![^>]*class="[^"]*\b(?:flair|badge|tag|comments?)\b)[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<\/h[1-4]>/i)
+      || block.match(/<a\b(?![^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair|badge|tag|post[_-]?comments|comments|bylink)\b)[^>]*href="([^"]*\/comments\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!titleLinkMatch) continue;
+
+    const href = decodeHtml(titleLinkMatch[1]);
+    const rawTitleHtml = titleLinkMatch[2].replace(
+      /<[^>]*class="[^"]*\b(?:post[_-]?flair|linkflairlabel|flair|badge|tag)\b[^"]*"[^>]*>[\s\S]*?<\/[^>]+>/gi,
+      " "
+    );
+    const title = decodeHtml(rawTitleHtml);
+    if (!title || title.length < 2) continue;
+    if (flair && title.toLowerCase() === flair.toLowerCase()) continue;
+
+    const blockIdMatch = block.match(/<div\b[^>]*\bid="([a-z0-9]+)"/i);
+    const hrefIdMatch = href.match(/\/comments\/([a-z0-9]+)\//i);
+    const id = (hrefIdMatch && hrefIdMatch[1]) || (blockIdMatch && blockIdMatch[1]) || "";
+
+    let author = extractFirstMatchText(block, [
+      /<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
+      /<span\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i,
+      /href="[^"]*\/(?:u|user)\/([^"/?#]+)/i,
+      /\bu\/([A-Za-z0-9_-]{2,24})\b/
+    ]).replace(/^u\//i, "");
+    if (!author) author = "anon";
+
+    const scoreTitleMatch = block.match(/<[^>]*class="[^"]*\b(?:post[_-]?score|score|unvoted|likes|votes?)\b[^"]*"[^>]*\btitle="([^"]+)"/i);
+    const scoreText = scoreTitleMatch
+      ? scoreTitleMatch[1]
+      : extractFirstMatchText(block, [
+          /<[^>]*class="[^"]*\b(?:post[_-]?score|score|unvoted|likes|votes?)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i,
+          /data-score="([^"]+)"/i
+        ]);
+    const score = parseCompactNumber(scoreText);
+
+    const timeAgo = extractFirstMatchText(block, [
+      /<span\b[^>]*class="[^"]*\bcreated\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i
+    ]) || extractTimeAgoFromBlock(block);
 
     const commentsText = extractFirstMatchText(block, [
       /<a\b[^>]*class="[^"]*\b(?:post[_-]?comments|comments|bylink)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
@@ -538,42 +564,46 @@ function parseHtmlPosts(htmlText, sub, limit) {
     });
   }
 
-  const after = posts.length > 0 && posts[posts.length - 1].id
-    ? `t3_${posts[posts.length - 1].id}`
-    : null;
+  const nextLinkMatch = cleanedHtml.match(/href="[^"]*[?&]after=(t3_[a-z0-9]+)"/i);
+  const after = (nextLinkMatch && nextLinkMatch[1])
+    || (posts.length > 0 && posts[posts.length - 1].id ? `t3_${posts[posts.length - 1].id}` : null);
 
   return { posts, after };
 }
 
 function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
-  const title = extractFirstMatchText(htmlText, [
+  const cleanedHtml = stripChromeNoise(htmlText);
+  const title = extractFirstMatchText(cleanedHtml, [
     /<h1\b[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/h1>/i,
     /<h1\b[^>]*>([\s\S]*?)<\/h1>/i,
     /<a\b[^>]*class="[^"]*\b(?:post[_-]?title|title)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
     /<title\b[^>]*>([\s\S]*?)<\/title>/i
   ]).replace(/\s*(?::\s*r\/.*|\s*-\s*Redlib.*|\s*-\s*Reddit.*)$/i, "") || `Post ${cleanId || cleanSub}`;
 
-  const author = (extractFirstMatchText(htmlText, [
+  const author = (extractFirstMatchText(cleanedHtml, [
     /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*class="[^"]*\b(?:post[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
-    /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i
+    /href="[^"]*\/(?:u|user)\/([^"/?#]+)/i
   ]) || "anon").replace(/^u\//i, "");
 
-  const scoreText = extractFirstMatchText(htmlText, [
-    /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<[^>]*class="[^"]*\b(?:post[_-]?score|score)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
-  ]);
+  const scoreTitleMatch = cleanedHtml.match(/<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<[^>]*class="[^"]*\b(?:post[_-]?score|score)\b[^"]*"[^>]*\btitle="([^"]+)"/i);
+  const scoreText = scoreTitleMatch
+    ? scoreTitleMatch[1]
+    : extractFirstMatchText(cleanedHtml, [
+        /<div\b[^>]*class="[^"]*\b(?:post[_-]?main|post|submission)\b[^"]*"[^>]*>[\s\S]*?<[^>]*class="[^"]*\b(?:post[_-]?score|score)\b[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i
+      ]);
   const score = parseCompactNumber(scoreText);
 
-  const selftext = extractFirstMatchText(htmlText, [
+  const selftext = extractFirstMatchText(cleanedHtml, [
     /<div\b[^>]*class="[^"]*\b(?:post[_-]?body|post[_-]?selftext|selftext|usertext-body)\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i
   ]);
 
-  const url = extractFirstMatchText(htmlText, [
+  const url = extractFirstMatchText(cleanedHtml, [
     /<a\b[^>]*class="[^"]*\b(?:post[_-]?link|external-link)\b[^"]*"[^>]*href="(https?:\/\/[^"]+)"/i
   ]);
 
-  const commentsSectionMatch = htmlText.match(/<(?:div|section)\b[^>]*(?:id="[^"]*comment[^"]*"|class="[^"]*\b(?:comments?[_-]?section|comment[_-]?list|comments?)\b[^"]*")[^>]*>/i);
+  const commentsSectionMatch = cleanedHtml.match(/<(?:div|section)\b[^>]*(?:id="[^"]*comment[^"]*"|class="[^"]*\b(?:comments?[_-]?section|comment[_-]?list|comments?)\b[^"]*")[^>]*>/i);
   const commentsScopeStart = commentsSectionMatch ? commentsSectionMatch.index : 0;
-  const commentsScopeHtml = htmlText.slice(commentsScopeStart);
+  const commentsScopeHtml = cleanedHtml.slice(commentsScopeStart);
 
   const comments = [];
   const commentBlocks = extractBalancedBlocks(
@@ -585,7 +615,7 @@ function parseHtmlThread(htmlText, cleanSub, cleanId, cleanPath) {
   for (const blk of commentBlocks) {
     const cAuthor = (extractFirstMatchText(blk.html, [
       /<a\b[^>]*class="[^"]*\b(?:comment[_-]?author|author)\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i,
-      /href="[^"]*\/u(?:ser)?\/([^"/?#]+)/i
+      /href="[^"]*\/(?:u|user)\/([^"/?#]+)/i
     ]) || "anon").replace(/^u\//i, "");
 
     const cBody = extractFirstMatchText(blk.html, [
@@ -648,63 +678,97 @@ function storeCache(key, payload) {
 
 async function fetchSubredditData({ sub, sort, limit, after }) {
   await refreshInstances(false);
+  const tag = `r/${sub} [${sort}]`;
   const cacheKey = `sub:${sub.toLowerCase()}:${sort}:${limit}:${after || ""}`;
 
   const memHit = memoryCache.get(cacheKey);
   if (memHit && Date.now() - memHit.ts < 60 * 1000) {
+    console.log(`[sub] ${tag} -> hit memory cache (${memHit.payload.posts.length} posts)`);
     return { ...memHit.payload, source: `${memHit.payload.source}-mem` };
   }
 
   const afterQuery = after ? `&after=${encodeURIComponent(after)}` : "";
   const candidates = getActiveInstances();
+  const skipHtmlFor = new Set();
+  console.log(`[sub] ${tag} -> trying ${candidates.length} instances`);
 
   for (const base of candidates) {
+    const jsonUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
     try {
-      const jsonUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
       const raw = await httpGetText(jsonUrl, 8000);
       const parsed = parseJsonListing(raw, sub, limit);
       if (parsed.posts.length > 0) {
+        console.log(`[sub] ${tag} -> ok redlib-json (${base}, ${parsed.posts.length} posts)`);
         const payload = { ...parsed, source: "redlib-json" };
         storeCache(cacheKey, payload);
         return payload;
       }
-    } catch (_) {
+      console.log(`[sub] ${tag} -> empty redlib-json (${base})`);
+    } catch (err) {
+      const reason = errReason(err);
       markInstanceBad(base);
+      if (shouldSkipHtmlForInstance(reason)) {
+        skipHtmlFor.add(base);
+      }
+      console.log(`[sub] ${tag} -> fail redlib-json (${base}): ${reason}`);
     }
   }
 
   for (const base of candidates) {
+    if (skipHtmlFor.has(base)) {
+      console.log(`[sub] ${tag} -> skip redlib-html (${base}): already rejected in JSON pass`);
+      continue;
+    }
+
+    const htmlUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}?limit=${limit}${afterQuery}`;
     try {
-      const htmlUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}?limit=${limit}${afterQuery}`;
       const html = await httpGetText(htmlUrl, 8000);
+      const blockedReason = detectBlockedHtml(html);
+      if (blockedReason) {
+        markInstanceBad(base);
+        skipHtmlFor.add(base);
+        console.log(`[sub] ${tag} -> blocked redlib-html (${base}): ${blockedReason}, len=${html.length}`);
+        continue;
+      }
+
       const parsed = parseHtmlPosts(html, sub, limit);
       if (parsed.posts.length > 0) {
+        console.log(`[sub] ${tag} -> ok redlib-html (${base}, ${parsed.posts.length} posts)`);
         const payload = { ...parsed, source: "redlib-html" };
         storeCache(cacheKey, payload);
         return payload;
       }
-    } catch (_) {
       markInstanceBad(base);
+      const sample = decodeHtml(stripChromeNoise(html)).slice(0, 140);
+      console.log(`[sub] ${tag} -> empty redlib-html (${base}, len=${html.length}, sample="${sample}")`);
+    } catch (err) {
+      markInstanceBad(base);
+      console.log(`[sub] ${tag} -> fail redlib-html (${base}): ${errReason(err)}`);
     }
   }
 
+  const redditJsonUrl = `https://old.reddit.com/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
   try {
-    const rssUrl = `https://old.reddit.com/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.rss?limit=${limit}${afterQuery}`;
-    const xml = await httpGetText(rssUrl, 10000);
-    const parsed = parseRssFeed(xml, sub, limit);
+    const raw = await httpGetText(redditJsonUrl, 10000);
+    const parsed = parseJsonListing(raw, sub, limit);
     if (parsed.posts.length > 0) {
-      const payload = { ...parsed, source: "reddit-rss" };
+      console.log(`[sub] ${tag} -> ok reddit-json (${parsed.posts.length} posts)`);
+      const payload = { ...parsed, source: "reddit-json" };
       storeCache(cacheKey, payload);
       return payload;
     }
-  } catch (_) {
+    console.log(`[sub] ${tag} -> empty reddit-json`);
+  } catch (err) {
+    console.log(`[sub] ${tag} -> fail reddit-json: ${errReason(err)}`);
   }
 
   const diskHit = diskCache[cacheKey] || diskCache[`sub:${sub.toLowerCase()}:${sort}:${limit}:`];
   if (diskHit && Array.isArray(diskHit.posts) && diskHit.posts.length > 0) {
+    console.log(`[sub] ${tag} -> hit disk cache (${diskHit.posts.length} posts)`);
     return { ...diskHit, source: "cache" };
   }
 
+  console.log(`[sub] ${tag} -> FALLBACK (all upstream sources failed or empty)`);
   return {
     source: "fallback",
     after: null,
@@ -775,7 +839,9 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
   for (const url of jsonEndpoints) {
     try {
       const raw = await httpGetText(url, 9000);
-      const json = JSON.parse(raw);
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || /^\s*</.test(trimmed)) continue;
+      const json = JSON.parse(trimmed);
       if (Array.isArray(json) && json.length >= 2) {
         const postChildren = json[0] && json[0].data && json[0].data.children;
         const postRaw = Array.isArray(postChildren) && postChildren[0] ? postChildren[0] : {};
