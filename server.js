@@ -8,7 +8,8 @@ const PORT = process.env.PORT || 4010;
 const CACHE_FILE = path.join(__dirname, "posts-cache.json");
 const INSTANCES_TTL_OK_MS = 15 * 60 * 1000;
 const INSTANCES_TTL_ERR_MS = 5 * 60 * 1000;
-const BAD_INSTANCE_COOLDOWN_MS = 10 * 60 * 1000;
+const HARD_BAD_COOLDOWN_MS = 15 * 60 * 1000;
+const SOFT_BAD_COOLDOWN_MS = 3 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 12000;
 
 const FALLBACK_INSTANCES = [
@@ -100,6 +101,37 @@ function decodeHtml(str) {
     .trim();
 }
 
+function looksLikeAntiBotTarpit(html) {
+  const cleanedHtml = stripChromeNoise(String(html || ""));
+  const hasPostMarkers =
+    /class="[^"]*\b(?:post|submission|thing|feed-item|entry|post_title)\b[^"]*"/i.test(cleanedHtml) ||
+    /href="[^"]*\/r\/[^"']+\/comments\/[^"']+"/i.test(cleanedHtml);
+
+  if (hasPostMarkers) return false;
+
+  const plain = decodeHtml(cleanedHtml);
+  if (!plain) return false;
+
+  const tagMatches = cleanedHtml.match(/<[a-zA-Z][^>]*>/g);
+  const tagCount = tagMatches ? tagMatches.length : 0;
+
+  if (tagCount < 8 && plain.length > 200) {
+    return true;
+  }
+
+  const words = plain.toLowerCase().match(/[\p{L}\p{N}_'-]+/gu) || [];
+  if (words.length >= 25) {
+    const uniqueWords = new Set(words);
+    const diversity = uniqueWords.size / words.length;
+    const repeatedPhrases = /(.)\1{12,}|(\b\w+\b(?:\s+\b\w+\b){0,3}\b)(?:.*\2){3,}/iu.test(plain);
+    if (diversity < 0.35 || repeatedPhrases) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function detectBlockedHtml(html) {
   const txt = decodeHtml(html);
   if (/prove you're human|i'm a scraper|captcha|cf-browser-verification|just a moment\.\.\.|checking your browser|verifying your browser/i.test(txt)) {
@@ -107,6 +139,9 @@ function detectBlockedHtml(html) {
   }
   if (/still loading\. try again|allow cookies for this site|continue with cookies enabled/i.test(txt)) {
     return "cookie/js-gate";
+  }
+  if (looksLikeAntiBotTarpit(html)) {
+    return "anti-bot text garbage";
   }
   return "";
 }
@@ -371,8 +406,16 @@ function getActiveInstances() {
   return healthy.length > 0 ? [...healthy, ...coolingDown] : [...cachedInstances];
 }
 
-function markInstanceBad(inst) {
-  badInstanceUntil.set(inst, Date.now() + BAD_INSTANCE_COOLDOWN_MS);
+function classifyFailure(reasonMsg) {
+  const msg = String(reasonMsg || "");
+  if (/\bHTTP (?:403|418)\b/i.test(msg)) return "blocked";
+  if (/\bHTTP 429\b/i.test(msg)) return "429";
+  return "network";
+}
+
+function markInstanceBad(inst, kind = "network") {
+  const cooldownMs = kind === "blocked" ? HARD_BAD_COOLDOWN_MS : SOFT_BAD_COOLDOWN_MS;
+  badInstanceUntil.set(inst, Date.now() + cooldownMs);
 }
 
 function shouldSkipHtmlForInstance(reasonMsg) {
@@ -706,7 +749,8 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
       console.log(`[sub] ${tag} -> empty redlib-json (${base})`);
     } catch (err) {
       const reason = errReason(err);
-      markInstanceBad(base);
+      const kind = classifyFailure(reason);
+      markInstanceBad(base, kind);
       if (shouldSkipHtmlForInstance(reason)) {
         skipHtmlFor.add(base);
       }
@@ -725,7 +769,7 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
       const html = await httpGetText(htmlUrl, 8000);
       const blockedReason = detectBlockedHtml(html);
       if (blockedReason) {
-        markInstanceBad(base);
+        markInstanceBad(base, "blocked");
         skipHtmlFor.add(base);
         console.log(`[sub] ${tag} -> blocked redlib-html (${base}): ${blockedReason}, len=${html.length}`);
         continue;
@@ -738,12 +782,13 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
         storeCache(cacheKey, payload);
         return payload;
       }
-      markInstanceBad(base);
+      markInstanceBad(base, "network");
       const sample = decodeHtml(stripChromeNoise(html)).slice(0, 140);
       console.log(`[sub] ${tag} -> empty redlib-html (${base}, len=${html.length}, sample="${sample}")`);
     } catch (err) {
-      markInstanceBad(base);
-      console.log(`[sub] ${tag} -> fail redlib-html (${base}): ${errReason(err)}`);
+      const reason = errReason(err);
+      markInstanceBad(base, classifyFailure(reason));
+      console.log(`[sub] ${tag} -> fail redlib-html (${base}): ${reason}`);
     }
   }
 
