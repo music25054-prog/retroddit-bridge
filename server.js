@@ -6,6 +6,11 @@ const { URL } = require("url");
 
 const PORT = process.env.PORT || 4010;
 const CACHE_FILE = path.join(__dirname, "posts-cache.json");
+const COOKIE_FILE = process.env.REDDIT_COOKIE_FILE || path.join(__dirname, "cookie.txt");
+const DEFAULT_USER_AGENT =
+  process.env.REDDIT_USER_AGENT ||
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
+
 const INSTANCES_TTL_OK_MS = 15 * 60 * 1000;
 const INSTANCES_TTL_ERR_MS = 5 * 60 * 1000;
 const HARD_BAD_COOLDOWN_MS = 15 * 60 * 1000;
@@ -38,6 +43,26 @@ let diskCache = loadDiskCache();
 function errReason(err) {
   if (!err) return "unknown error";
   return err.message ? err.message : String(err);
+}
+
+function getSessionCookie() {
+  if (typeof process.env.REDDIT_COOKIE === "string" && process.env.REDDIT_COOKIE.trim()) {
+    return process.env.REDDIT_COOKIE.trim();
+  }
+  try {
+    if (fs.existsSync(COOKIE_FILE)) {
+      const raw = fs.readFileSync(COOKIE_FILE, "utf8");
+      const cleaned = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#"))
+        .join("; ")
+        .trim();
+      if (cleaned) return cleaned;
+    }
+  } catch (_) {
+  }
+  return "";
 }
 
 function loadDiskCache() {
@@ -102,7 +127,12 @@ function decodeHtml(str) {
 }
 
 function looksLikeAntiBotTarpit(html) {
-  const cleanedHtml = stripChromeNoise(String(html || ""));
+  const rawHtml = String(html || "");
+  if (!/<(?:!doctype|html|head|body|div|main|section|article|p|span|a)\b/i.test(rawHtml)) {
+    return false;
+  }
+
+  const cleanedHtml = stripChromeNoise(rawHtml);
   const hasPostMarkers =
     /class="[^"]*\b(?:post|submission|thing|feed-item|entry|post_title)\b[^"]*"/i.test(cleanedHtml) ||
     /href="[^"]*\/r\/[^"']+\/comments\/[^"']+"/i.test(cleanedHtml);
@@ -133,14 +163,18 @@ function looksLikeAntiBotTarpit(html) {
 }
 
 function detectBlockedHtml(html) {
-  const txt = decodeHtml(html);
-  if (/prove you're human|i'm a scraper|captcha|cf-browser-verification|just a moment\.\.\.|checking your browser|verifying your browser/i.test(txt)) {
+  const rawStr = String(html || "");
+  if (/you've been blocked by network security/i.test(rawStr)) {
+    return "reddit network security block";
+  }
+  const txt = decodeHtml(rawStr);
+  if (/you've been blocked by network security|prove you're human|i'm a scraper|captcha|cf-browser-verification|just a moment\.\.\.|checking your browser|verifying your browser/i.test(txt)) {
     return "captcha/bot-challenge";
   }
   if (/still loading\. try again|allow cookies for this site|continue with cookies enabled/i.test(txt)) {
     return "cookie/js-gate";
   }
-  if (looksLikeAntiBotTarpit(html)) {
+  if (looksLikeAntiBotTarpit(rawStr)) {
     return "anti-bot text garbage";
   }
   return "";
@@ -254,7 +288,7 @@ function extractTimeAgoFromBlock(block) {
   return compactRel ? compactRel[1].trim() : "";
 }
 
-function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 4) {
+function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 4, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -265,23 +299,26 @@ function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 
     }
 
     const client = parsed.protocol === "https:" ? https : http;
+    const headers = {
+      "User-Agent": DEFAULT_USER_AGENT,
+      "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      ...extraHeaders
+    };
+
     const req = client.get(
       {
         hostname: parsed.hostname,
         port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
         path: `${parsed.pathname}${parsed.search}`,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9"
-        }
+        headers
       },
       (res) => {
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
-          httpGetText(nextUrl, timeoutMs, redirectsLeft - 1).then(resolve, reject);
+          httpGetText(nextUrl, timeoutMs, redirectsLeft - 1, extraHeaders).then(resolve, reject);
           return;
         }
 
@@ -304,6 +341,19 @@ function httpGetText(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, redirectsLeft = 
     });
     req.on("error", reject);
   });
+}
+
+function buildRedditSessionHeaders(acceptHeader = "application/json") {
+  const cookie = getSessionCookie();
+  const headers = {
+    "User-Agent": DEFAULT_USER_AGENT,
+    "Accept": acceptHeader,
+    "Accept-Language": "en-US,en;q=0.9"
+  };
+  if (cookie) {
+    headers["Cookie"] = cookie;
+  }
+  return headers;
 }
 
 function extractUrlsFromInstancesPayload(rawText) {
@@ -455,7 +505,7 @@ function normalizePost(raw, fallbackSub) {
 
 function parseJsonListing(rawJson, sub, limit) {
   const trimmed = String(rawJson || "").trim();
-  if (!trimmed || /^\s*</.test(trimmed)) {
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
     throw new Error("response is HTML/non-JSON");
   }
   const data = JSON.parse(trimmed);
@@ -731,6 +781,42 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
   }
 
   const afterQuery = after ? `&after=${encodeURIComponent(after)}` : "";
+  const sortQuery = sort && sort !== "hot" ? `&sort=${encodeURIComponent(sort)}` : "";
+  const hasCookie = Boolean(getSessionCookie());
+
+  if (hasCookie) {
+    const sessionJsonUrls = [
+      `https://www.reddit.com/r/${encodeURIComponent(sub)}.json?limit=${limit}&raw_json=1${sortQuery}${afterQuery}`,
+      `https://old.reddit.com/r/${encodeURIComponent(sub)}.json?limit=${limit}&raw_json=1${sortQuery}${afterQuery}`
+    ];
+
+    for (const url of sessionJsonUrls) {
+      try {
+        const raw = await httpGetText(url, 9000, 4, buildRedditSessionHeaders("application/json"));
+        const trimmed = String(raw || "").trim();
+        if (/you've been blocked by network security/i.test(trimmed)) {
+          console.log(`[sub] ${tag} -> blocked reddit-session-json (${url}): reddit network security block`);
+          continue;
+        }
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+          const blocked = detectBlockedHtml(trimmed);
+          console.log(`[sub] ${tag} -> non-json reddit-session-json (${url})${blocked ? `: ${blocked}` : ""}`);
+          continue;
+        }
+        const parsed = parseJsonListing(trimmed, sub, limit);
+        if (parsed.posts.length > 0) {
+          console.log(`[sub] ${tag} -> ok reddit-session-json (${url}, ${parsed.posts.length} posts)`);
+          const payload = { ...parsed, source: "reddit-session-json" };
+          storeCache(cacheKey, payload);
+          return payload;
+        }
+        console.log(`[sub] ${tag} -> empty reddit-session-json (${url})`);
+      } catch (err) {
+        console.log(`[sub] ${tag} -> fail reddit-session-json (${url}): ${errReason(err)}`);
+      }
+    }
+  }
+
   const candidates = getActiveInstances();
   const skipHtmlFor = new Set();
   console.log(`[sub] ${tag} -> trying ${candidates.length} instances`);
@@ -739,7 +825,17 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
     const jsonUrl = `${base}/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
     try {
       const raw = await httpGetText(jsonUrl, 8000);
-      const parsed = parseJsonListing(raw, sub, limit);
+      const trimmed = String(raw || "").trim();
+      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+        const blocked = detectBlockedHtml(trimmed);
+        if (blocked) {
+          markInstanceBad(base, "blocked");
+          skipHtmlFor.add(base);
+          console.log(`[sub] ${tag} -> blocked redlib-json (${base}): ${blocked}`);
+          continue;
+        }
+      }
+      const parsed = parseJsonListing(trimmed, sub, limit);
       if (parsed.posts.length > 0) {
         console.log(`[sub] ${tag} -> ok redlib-json (${base}, ${parsed.posts.length} posts)`);
         const payload = { ...parsed, source: "redlib-json" };
@@ -795,14 +891,20 @@ async function fetchSubredditData({ sub, sort, limit, after }) {
   const redditJsonUrl = `https://old.reddit.com/r/${encodeURIComponent(sub)}/${encodeURIComponent(sort)}.json?limit=${limit}&raw_json=1${afterQuery}`;
   try {
     const raw = await httpGetText(redditJsonUrl, 10000);
-    const parsed = parseJsonListing(raw, sub, limit);
-    if (parsed.posts.length > 0) {
-      console.log(`[sub] ${tag} -> ok reddit-json (${parsed.posts.length} posts)`);
-      const payload = { ...parsed, source: "reddit-json" };
-      storeCache(cacheKey, payload);
-      return payload;
+    const trimmed = String(raw || "").trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+      const blocked = detectBlockedHtml(trimmed);
+      console.log(`[sub] ${tag} -> blocked reddit-json: ${blocked || "non-JSON"}`);
+    } else {
+      const parsed = parseJsonListing(trimmed, sub, limit);
+      if (parsed.posts.length > 0) {
+        console.log(`[sub] ${tag} -> ok reddit-json (${parsed.posts.length} posts)`);
+        const payload = { ...parsed, source: "reddit-json" };
+        storeCache(cacheKey, payload);
+        return payload;
+      }
+      console.log(`[sub] ${tag} -> empty reddit-json`);
     }
-    console.log(`[sub] ${tag} -> empty reddit-json`);
   } catch (err) {
     console.log(`[sub] ${tag} -> fail reddit-json: ${errReason(err)}`);
   }
@@ -874,6 +976,33 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
   const baseThreadPath = cleanPath.endsWith(".json") ? cleanPath.slice(0, -5) : cleanPath;
   const jsonThreadPath = `${baseThreadPath}.json`;
 
+  const hasCookie = Boolean(getSessionCookie());
+  if (hasCookie) {
+    const sessionJsonUrls = [
+      `https://www.reddit.com${jsonThreadPath}?raw_json=1`,
+      `https://old.reddit.com${jsonThreadPath}?raw_json=1`
+    ];
+    for (const url of sessionJsonUrls) {
+      try {
+        const raw = await httpGetText(url, 9000, 4, buildRedditSessionHeaders("application/json"));
+        const trimmed = String(raw || "").trim();
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
+        const json = JSON.parse(trimmed);
+        if (Array.isArray(json) && json.length >= 2) {
+          const postChildren = json[0] && json[0].data && json[0].data.children;
+          const postRaw = Array.isArray(postChildren) && postChildren[0] ? postChildren[0] : {};
+          const post = normalizePost(postRaw, cleanSub);
+          const commentChildren = json[1] && json[1].data && json[1].data.children;
+          const comments = flattenComments(commentChildren, 0, []);
+          if (post.title || comments.length > 0) {
+            return { post, comments, source: "reddit-session-json" };
+          }
+        }
+      } catch (_) {
+      }
+    }
+  }
+
   const candidates = getActiveInstances();
 
   const jsonEndpoints = [
@@ -885,7 +1014,7 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
     try {
       const raw = await httpGetText(url, 9000);
       const trimmed = String(raw || "").trim();
-      if (!trimmed || /^\s*</.test(trimmed)) continue;
+      if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue;
       const json = JSON.parse(trimmed);
       if (Array.isArray(json) && json.length >= 2) {
         const postChildren = json[0] && json[0].data && json[0].data.children;
@@ -909,6 +1038,7 @@ async function fetchPostDetailsData({ sub, id, permalink }) {
   for (const url of htmlEndpoints) {
     try {
       const html = await httpGetText(url, 9000);
+      if (detectBlockedHtml(html)) continue;
       const parsed = parseHtmlThread(html, cleanSub, cleanId, baseThreadPath);
       if (parsed.post.selftext || parsed.comments.length > 0) {
         return { ...parsed, source: "html" };
@@ -951,7 +1081,11 @@ const server = http.createServer(async (req, res) => {
   const pathname = reqUrl.pathname;
 
   if (pathname === "/health") {
-    sendJson(res, 200, { status: "ok", instancesCount: cachedInstances.length });
+    sendJson(res, 200, {
+      status: "ok",
+      instancesCount: cachedInstances.length,
+      hasSessionCookie: Boolean(getSessionCookie())
+    });
     return;
   }
 
