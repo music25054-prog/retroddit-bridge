@@ -21,7 +21,8 @@ const FALLBACK_INSTANCES = [
   "https://redlib.catsarch.com",
   "https://redlib.perennialte.ch",
   "https://redlib.ducks.party",
-  "https://safereddit.com"
+  "https://safereddit.com",
+  "https://redlib.zanity.net"
 ];
 
 const INSTANCE_SOURCES = [
